@@ -1,0 +1,138 @@
+diff --git a/node_modules/react-native-screens/ios/tabs/host/RNSTabBarController.mm b/node_modules/react-native-screens/ios/tabs/host/RNSTabBarController.mm
+index 4e0e111..c24ae16 100644
+--- a/node_modules/react-native-screens/ios/tabs/host/RNSTabBarController.mm
++++ b/node_modules/react-native-screens/ios/tabs/host/RNSTabBarController.mm
+@@ -108,6 +108,9 @@ @implementation RNSTabBarController {
+ 
+   RNSTabsNavigationStateObserverRegistry *_observerRegistry;
+ 
++  /// The selected tab whose appearance this controller forwarded itself (see `viewWillAppear:`).
++  RNSTabsScreenViewController *_Nullable _tabWithForwardedAppearance;
++
+   RNSParentContainerItemRegistry *_Nonnull _parentContainerRegistry;
+ 
+   /// Screen key of the prominent tab (iOS 27+); nil when not set, letting UIKit decide. Kept as the screen key,
+@@ -209,6 +212,47 @@ - (void)detachFromParentContainerItem
+ 
+ #pragma mark - UIKit callbacks
+ 
++// On the UITab path UIKit doesn't forward this controller's appearance to the selected tab, so the tab stays
++// "disappeared" and UIKit skips it when passing the safe area down: its content and navigation bar sit under the status
++// bar and the tab bar until another tab is chosen. Attached while its parent appears, this controller even gets
++// `viewDidAppear:` without `viewWillAppear:`. Forward the appearance when UIKit hasn't.
++- (void)viewWillAppear:(BOOL)animated
++{
++  [super viewWillAppear:animated];
++
++  _tabWithForwardedAppearance = [self selectedTabWithoutAppearance];
++  [_tabWithForwardedAppearance beginAppearanceTransition:YES animated:animated];
++}
++
++- (void)viewDidAppear:(BOOL)animated
++{
++  [super viewDidAppear:animated];
++
++  RNSTabsScreenViewController *_Nullable tab = _tabWithForwardedAppearance;
++  _tabWithForwardedAppearance = nil;
++  if (tab == nil) {
++    tab = [self selectedTabWithoutAppearance];
++    [tab beginAppearanceTransition:YES animated:NO];
++  }
++  if (tab == nil) {
++    return;
++  }
++  [tab endAppearanceTransition];
++  // The tab takes the safe area it missed on its next layout.
++  [tab.view setNeedsLayout];
++  [tab.view layoutIfNeeded];
++}
++
++- (nullable RNSTabsScreenViewController *)selectedTabWithoutAppearance
++{
++  UIViewController *_Nullable selectedController = [self effectiveSelectedViewController];
++  if (![self usesUITabAPI] || ![selectedController isKindOfClass:RNSTabsScreenViewController.class]) {
++    return nil;
++  }
++  RNSTabsScreenViewController *tab = static_cast<RNSTabsScreenViewController *>(selectedController);
++  return tab.isAppearingOrAppeared ? nil : tab;
++}
++
+ - (void)didMoveToParentViewController:(UIViewController *)parent
+ {
+   [super didMoveToParentViewController:parent];
+diff --git a/node_modules/react-native-screens/ios/tabs/host/RNSTabsHostComponentView.mm b/node_modules/react-native-screens/ios/tabs/host/RNSTabsHostComponentView.mm
+index 84181aa..2642ebb 100644
+--- a/node_modules/react-native-screens/ios/tabs/host/RNSTabsHostComponentView.mm
++++ b/node_modules/react-native-screens/ios/tabs/host/RNSTabsHostComponentView.mm
+@@ -49,6 +49,8 @@ @implementation RNSTabsHostComponentView {
+   BOOL _hasModifiedTabsScreensInCurrentTransaction;
+   BOOL _hasModifiedBottomAccessoryInCurrentTransation;
+   BOOL _needsTabBarAppearanceUpdate;
++  // YES once a mounting transaction has installed the tabs in the controller.
++  BOOL _hasMountedTabs;
+ 
+   RNSTabsNavigationStateUpdateRequest *_Nullable _navStateRequest;
+ 
+@@ -128,7 +130,16 @@ - (void)invalidateImpl
+ 
+ - (void)didMoveToWindow
+ {
+-  if (self.window != nil && _controller.parentViewController == nil) {
++  [self attachControllerIfNeeded];
++}
++
++// Attaches the controller to the parent view controller once the host is in a window and its tabs are installed.
++// Attached before its tabs, as when the host mounts into a window already on screen, the controller appears with no
++// tab selected, and on the UITab path the tab UIKit then selects never appears (see RNSTabBarController's
++// `viewWillAppear:`): it keeps a zero safe area until another tab is chosen.
++- (void)attachControllerIfNeeded
++{
++  if (_hasMountedTabs && self.window != nil && _controller.parentViewController == nil) {
+     // Size the view to the host before attaching: the tabs were installed at the main screen's size and UIKit
+     // doesn't rebuild the tab bar on a later resize (iPhone Duo side rail).
+     // See https://github.com/software-mansion/react-native-screens/issues/4989.
+@@ -413,6 +424,10 @@ - (void)mountingTransactionDidMount:(const facebook::react::MountingTransaction
+     [self updateContainer];
+   }
+   [_controller reactMountingTransactionDidMount];
++  if (!_hasMountedTabs) {
++    _hasMountedTabs = YES;
++    [self attachControllerIfNeeded];
++  }
+ }
+ 
+ #pragma mark - Common
+diff --git a/node_modules/react-native-screens/ios/tabs/screen/RNSTabsScreenViewController.h b/node_modules/react-native-screens/ios/tabs/screen/RNSTabsScreenViewController.h
+index eb156b9..35e8afc 100644
+--- a/node_modules/react-native-screens/ios/tabs/screen/RNSTabsScreenViewController.h
++++ b/node_modules/react-native-screens/ios/tabs/screen/RNSTabsScreenViewController.h
+@@ -21,6 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
+ @property (nonatomic, strong, readonly, nullable) RNSTabsScreenComponentView *tabScreenComponentView;
+ @property (nonatomic, weak, readonly, nullable) id<RNSTabsSpecialEffectsSupporting> tabsSpecialEffectsDelegate;
+ 
++/// YES from `viewWillAppear:` until `viewWillDisappear:`.
++@property (nonatomic, readonly) BOOL isAppearingOrAppeared;
++
+ /**
+  * Tell the controller that the tab screen it owns has got its react-props related to appearance changed.
+  */
+diff --git a/node_modules/react-native-screens/ios/tabs/screen/RNSTabsScreenViewController.mm b/node_modules/react-native-screens/ios/tabs/screen/RNSTabsScreenViewController.mm
+index e47f257..0c91ea5 100644
+--- a/node_modules/react-native-screens/ios/tabs/screen/RNSTabsScreenViewController.mm
++++ b/node_modules/react-native-screens/ios/tabs/screen/RNSTabsScreenViewController.mm
+@@ -41,6 +41,7 @@ - (void)tabScreenOrientationHasChanged
+ - (void)viewWillAppear:(BOOL)animated
+ {
+   [super viewWillAppear:animated];
++  _isAppearingOrAppeared = YES;
+   [self.tabScreenComponentView.reactEventEmitter emitOnWillAppear];
+ }
+ 
+@@ -53,6 +54,7 @@ - (void)viewDidAppear:(BOOL)animated
+ - (void)viewWillDisappear:(BOOL)animated
+ {
+   [super viewWillDisappear:animated];
++  _isAppearingOrAppeared = NO;
+   [self.tabScreenComponentView.reactEventEmitter emitOnWillDisappear];
+ }
+ 
